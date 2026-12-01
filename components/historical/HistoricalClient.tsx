@@ -25,6 +25,17 @@ export default function HistoricalClient({ canEdit }: { canEdit: boolean }) {
   const [yearF, setYearF] = useState("all");
   const [payerF, setPayerF] = useState("all");
   const [busy, setBusy] = useState("");
+  const [groupBy, setGroupBy] = useState<"payer" | "state" | "year" | "none">("payer");
+  const [sort, setSort] = useState<{ key: string; dir: 1 | -1 } | null>(null);
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const cycleSort = (key: string) =>
+    setSort((s) => (!s || s.key !== key ? { key, dir: 1 } : s.dir === 1 ? { key, dir: -1 } : null));
+  const toggleGroup = (key: string) =>
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      next.has(key) ? next.delete(key) : next.add(key);
+      return next;
+    });
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -210,7 +221,163 @@ export default function HistoricalClient({ canEdit }: { canEdit: boolean }) {
   };
 
   const RENDER_CAP = 500;
-  const shown = filtered.slice(0, RENDER_CAP);
+
+  // ---- Reorganized view: summary, sorting, grouping ----
+  const num = (v: number | null | undefined) => (typeof v === "number" ? v : 0);
+  const service = (r: Row) => r.code_used || r.cpt_code || r.rev_code || "";
+  const paidPct = (r: Row): number | null => {
+    const b = num(r.billed_per_day);
+    return b > 0 ? num(r.paid_per_day) / b : null;
+  };
+  const pctClass = (p: number | null) =>
+    p == null ? "text-surface-muted" : p >= 0.25 ? "text-recovered" : p >= 0.15 ? "text-gold" : "text-risk";
+
+  // Headline numbers over the filtered set.
+  const summary = useMemo(() => {
+    let billedSum = 0;
+    let paidSum = 0;
+    let bothN = 0;
+    let avgBilledSum = 0;
+    let avgBilledN = 0;
+    let avgPaidSum = 0;
+    let avgPaidN = 0;
+    const prefixes = new Set<string>();
+    const payerSet = new Set<string>();
+    const stateSet = new Set<string>();
+    for (const r of filtered) {
+      if (r.prefix) prefixes.add(r.prefix);
+      payerSet.add(payerBucket(r.payer));
+      if (r.state) stateSet.add(r.state);
+      if (r.billed_per_day != null) {
+        avgBilledSum += r.billed_per_day;
+        avgBilledN++;
+      }
+      if (r.paid_per_day != null) {
+        avgPaidSum += r.paid_per_day;
+        avgPaidN++;
+      }
+      if (r.billed_per_day != null && r.paid_per_day != null) {
+        billedSum += r.billed_per_day;
+        paidSum += r.paid_per_day;
+        bothN++;
+      }
+    }
+    return {
+      prefixes: prefixes.size,
+      payers: payerSet.size,
+      states: stateSet.size,
+      avgBilled: avgBilledN ? avgBilledSum / avgBilledN : 0,
+      avgPaid: avgPaidN ? avgPaidSum / avgPaidN : 0,
+      blendedPct: billedSum > 0 ? paidSum / billedSum : null,
+      _bothN: bothN,
+    };
+  }, [filtered]);
+
+  // Apply the active header sort to the filtered rows.
+  const sorted = useMemo(() => {
+    if (!sort) return filtered;
+    const valOf = (r: Row): number | string => {
+      switch (sort.key) {
+        case "prefix": return r.prefix ?? "";
+        case "stateyear": return `${r.state ?? ""} ${r.year ?? ""}`;
+        case "service": return service(r);
+        case "description": return r.description ?? "";
+        case "billed": return num(r.billed_per_day);
+        case "paid": return num(r.paid_per_day);
+        case "pct": return paidPct(r) ?? -1;
+        default: return "";
+      }
+    };
+    const copy = [...filtered];
+    copy.sort((a, b) => {
+      const va = valOf(a);
+      const vb = valOf(b);
+      const cmp =
+        typeof va === "number" && typeof vb === "number"
+          ? va - vb
+          : String(va).localeCompare(String(vb), undefined, { sensitivity: "base", numeric: true });
+      return cmp * sort.dir;
+    });
+    return copy;
+  }, [filtered, sort]);
+
+  // Group the (sorted) rows for the grouped view.
+  const groupKeyOf = (r: Row) =>
+    groupBy === "payer" ? payerBucket(r.payer) : groupBy === "state" ? r.state || "—" : r.year || "—";
+  const groups = useMemo(() => {
+    if (groupBy === "none") return null;
+    const m = new Map<string, Row[]>();
+    for (const r of sorted) {
+      const k = groupKeyOf(r);
+      if (!m.has(k)) m.set(k, []);
+      m.get(k)!.push(r);
+    }
+    const arr = Array.from(m.entries()).map(([key, rs]) => {
+      let billed = 0;
+      let paid = 0;
+      let paidSum = 0;
+      let paidN = 0;
+      const pfx = new Set<string>();
+      for (const r of rs) {
+        if (r.prefix) pfx.add(r.prefix);
+        if (r.paid_per_day != null) {
+          paidSum += r.paid_per_day;
+          paidN++;
+        }
+        if (r.billed_per_day != null && r.paid_per_day != null) {
+          billed += r.billed_per_day;
+          paid += r.paid_per_day;
+        }
+      }
+      return {
+        key,
+        rows: rs,
+        prefixes: pfx.size,
+        avgPaid: paidN ? paidSum / paidN : 0,
+        pct: billed > 0 ? paid / billed : null,
+      };
+    });
+    arr.sort((a, b) => b.rows.length - a.rows.length);
+    return arr;
+  }, [sorted, groupBy]);
+
+  // Flatten to display items (group headers + rows), capped for render.
+  type Item = { t: "g"; g: NonNullable<typeof groups>[number] } | { t: "r"; r: Row };
+  const items = useMemo<Item[]>(() => {
+    const out: Item[] = [];
+    let n = 0;
+    if (groups) {
+      for (const g of groups) {
+        out.push({ t: "g", g });
+        if (!collapsed.has(g.key)) {
+          for (const r of g.rows) {
+            if (n >= RENDER_CAP) break;
+            out.push({ t: "r", r });
+            n++;
+          }
+        }
+        if (n >= RENDER_CAP) break;
+      }
+    } else {
+      for (const r of sorted) {
+        if (n >= RENDER_CAP) break;
+        out.push({ t: "r", r });
+        n++;
+      }
+    }
+    return out;
+  }, [groups, sorted, collapsed]);
+
+  const COLS = 7;
+  const SortHead = ({ k, label, right }: { k: string; label: string; right?: boolean }) => (
+    <th
+      className={`th cursor-pointer select-none hover:text-surface-ink ${right ? "text-right" : ""}`}
+      onClick={() => cycleSort(k)}
+    >
+      {label}
+      {sort?.key === k && <span className="ml-1 text-command">{sort.dir === 1 ? "▲" : "▼"}</span>}
+    </th>
+  );
 
   const exportXlsx = async () => {
     const XLSX = await import("xlsx");
@@ -260,6 +427,17 @@ export default function HistoricalClient({ canEdit }: { canEdit: boolean }) {
             <option key={p} value={p}>{p}</option>
           ))}
         </select>
+        <select
+          value={groupBy}
+          onChange={(e) => setGroupBy(e.target.value as "payer" | "state" | "year" | "none")}
+          className="input max-w-[10rem]"
+          title="Group the rows"
+        >
+          <option value="payer">Group by Payer</option>
+          <option value="state">Group by State</option>
+          <option value="year">Group by Year</option>
+          <option value="none">No grouping</option>
+        </select>
         <div className="ml-auto flex items-center gap-3 text-xs">
           {busy && <span className="font-medium text-secured">{busy}</span>}
           <span className="text-surface-muted">
@@ -292,25 +470,24 @@ export default function HistoricalClient({ canEdit }: { canEdit: boolean }) {
       </div>
 
       {!loading && (
-        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-b border-surface-border bg-surface px-6 py-3 text-sm">
-          <span className="text-surface-muted">
-            <b className="text-surface-ink">{filtered.length}</b> codes
-          </span>
-          <span className="text-surface-muted">
-            <b className="text-surface-ink">
-              {new Set(filtered.map((r) => r.prefix)).size}
-            </b>{" "}
-            prefixes
-          </span>
-          <span className="text-surface-muted">
-            <b className="text-surface-ink">
-              {new Set(filtered.map((r) => r.payer)).size}
-            </b>{" "}
-            payers
-          </span>
-          <span className="text-surface-muted">
-            States: <b className="text-surface-ink">{states.join(", ") || "—"}</b>
-          </span>
+        <div className="grid grid-cols-2 gap-3 border-b border-surface-border bg-surface px-6 py-3 sm:grid-cols-3 lg:grid-cols-6">
+          {[
+            { l: "Prefixes", v: summary.prefixes.toLocaleString() },
+            { l: "Payers", v: String(summary.payers) },
+            { l: "States", v: String(summary.states) },
+            { l: "Avg Billed/Day", v: moneyCents(Math.round(summary.avgBilled)) },
+            { l: "Avg Paid/Day", v: moneyCents(Math.round(summary.avgPaid)), tone: "text-recovered" },
+            {
+              l: "Avg Paid %",
+              v: summary.blendedPct == null ? "—" : `${Math.round(summary.blendedPct * 100)}%`,
+              tone: "text-gold",
+            },
+          ].map((c) => (
+            <div key={c.l} className="rounded-xl border border-surface-border bg-surface-card px-3 py-2">
+              <div className="text-[10px] font-semibold uppercase tracking-wide text-surface-muted">{c.l}</div>
+              <div className={`mt-0.5 font-display text-lg font-bold ${c.tone ?? "text-surface-ink"}`}>{c.v}</div>
+            </div>
+          ))}
         </div>
       )}
 
@@ -318,28 +495,24 @@ export default function HistoricalClient({ canEdit }: { canEdit: boolean }) {
         <table className="w-full border-separate border-spacing-0 text-sm">
           <thead className="sticky top-0 z-10 bg-surface">
             <tr>
-              <th className="th">Prefix</th>
-              <th className="th">State</th>
-              <th className="th">Year</th>
-              <th className="th">Payer</th>
-              <th className="th">Type</th>
-              <th className="th">Code</th>
-              <th className="th">CPT</th>
-              <th className="th">Rev</th>
-              <th className="th">Description</th>
-              <th className="th text-right">Billed/Day</th>
-              <th className="th text-right">Paid/Day</th>
+              <SortHead k="prefix" label="Prefix" />
+              <SortHead k="stateyear" label="State · Yr" />
+              <SortHead k="service" label="Service" />
+              <SortHead k="description" label="Description" />
+              <SortHead k="billed" label="Billed/Day" right />
+              <SortHead k="paid" label="Paid/Day" right />
+              <SortHead k="pct" label="Paid %" right />
             </tr>
           </thead>
           <tbody>
             {loading && (
               <tr>
-                <td colSpan={11} className="td py-10 text-center text-surface-muted">Loading…</td>
+                <td colSpan={COLS} className="td py-10 text-center text-surface-muted">Loading…</td>
               </tr>
             )}
             {!loading && filtered.length === 0 && (
               <tr>
-                <td colSpan={11} className="td py-10 text-center text-surface-muted">
+                <td colSpan={COLS} className="td py-10 text-center text-surface-muted">
                   {rows.length === 0
                     ? "No reference data yet. Upload a Prefix Data export to build it."
                     : "No matches."}
@@ -347,25 +520,57 @@ export default function HistoricalClient({ canEdit }: { canEdit: boolean }) {
               </tr>
             )}
             {!loading &&
-              shown.map((r, i) => (
-                <tr key={r.id} className={i % 2 ? "bg-surface/40" : "bg-surface-card"}>
-                  <td className="td font-mono font-semibold">{r.prefix || "—"}</td>
-                  <td className="td text-xs">{r.state}</td>
-                  <td className="td text-xs">{r.year}</td>
-                  <td className="td">{r.payer}</td>
-                  <td className="td text-xs">{r.code_type}</td>
-                  <td className="td font-mono text-xs">{r.code_used}</td>
-                  <td className="td font-mono text-xs">{r.cpt_code}</td>
-                  <td className="td font-mono text-xs">{r.rev_code}</td>
-                  <td className="td max-w-[20rem] truncate text-xs text-surface-muted">{r.description}</td>
-                  <td className="td text-right font-mono">{moneyCents(r.billed_per_day)}</td>
-                  <td className="td text-right font-mono text-recovered">{moneyCents(r.paid_per_day)}</td>
-                </tr>
-              ))}
+              items.map((it, i) => {
+                if (it.t === "g") {
+                  const g = it.g;
+                  const open = !collapsed.has(g.key);
+                  return (
+                    <tr key={`g-${g.key}`} className="bg-command/[0.05]">
+                      <td colSpan={COLS} className="td">
+                        <button onClick={() => toggleGroup(g.key)} className="flex w-full items-center gap-3 text-left">
+                          <span className="w-3 text-gold">{open ? "▾" : "▸"}</span>
+                          <span className="font-semibold">{g.key || "—"}</span>
+                          <span className="badge bg-surface text-surface-muted">{g.prefixes} prefixes</span>
+                          <span className="ml-auto font-mono text-xs text-surface-muted">
+                            avg paid/day{" "}
+                            <b className="text-recovered">{moneyCents(Math.round(g.avgPaid))}</b>
+                            {g.pct != null && (
+                              <>
+                                <span className="mx-1 opacity-50">·</span>
+                                <b className={pctClass(g.pct)}>{Math.round(g.pct * 100)}%</b>
+                              </>
+                            )}
+                          </span>
+                        </button>
+                      </td>
+                    </tr>
+                  );
+                }
+                const r = it.r;
+                const p = paidPct(r);
+                return (
+                  <tr key={r.id} className={i % 2 ? "bg-surface/40" : "bg-surface-card"}>
+                    <td className="td font-mono font-semibold">{r.prefix || "—"}</td>
+                    <td className="td whitespace-nowrap text-xs">
+                      {r.state || "—"}
+                      {r.year ? <span className="text-surface-muted"> · {r.year}</span> : ""}
+                    </td>
+                    <td className="td font-mono text-xs" title={r.code_type}>{service(r) || "—"}</td>
+                    <td className="td max-w-[22rem] truncate text-xs text-surface-muted" title={r.description}>
+                      {r.description || "—"}
+                    </td>
+                    <td className="td text-right font-mono">{moneyCents(r.billed_per_day)}</td>
+                    <td className="td text-right font-mono text-recovered">{moneyCents(r.paid_per_day)}</td>
+                    <td className={`td text-right font-mono ${pctClass(p)}`}>
+                      {p == null ? "—" : `${Math.round(p * 100)}%`}
+                    </td>
+                  </tr>
+                );
+              })}
             {!loading && filtered.length > RENDER_CAP && (
               <tr>
-                <td colSpan={11} className="td py-3 text-center text-xs text-surface-muted">
-                  Showing first {RENDER_CAP} of {filtered.length} — refine your search.
+                <td colSpan={COLS} className="td py-3 text-center text-xs text-surface-muted">
+                  Showing first {RENDER_CAP} of {filtered.length.toLocaleString()} rows — refine your search or filters.
                 </td>
               </tr>
             )}
