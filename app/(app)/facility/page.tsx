@@ -111,9 +111,12 @@ export default async function FacilityDashboard({
   // Resilient fetch: one table erroring (RLS/permission/missing) must NOT crash
   // the whole dashboard — that section just shows nothing.
   const safeAll = <T,>(
-    build: (f: number, t: number) => PromiseLike<{ data: T[] | null; error: unknown }>
-  ) => selectAll<T>(build as never).catch(() => [] as T[]);
+    build: (f: number, t: number) => PromiseLike<{ data: T[] | null; error: unknown }>,
+    concurrency = 5
+  ) => selectAll<T>(build as never, 1000, concurrency).catch(() => [] as T[]);
 
+  // Big tables page in with higher concurrency so they finish in fewer round-trip
+  // waves (payments especially is ~140k rows).
   const [
     { data: facList },
     allClaimsRaw,
@@ -126,11 +129,11 @@ export default async function FacilityDashboard({
   ] = await Promise.all([
     supabase.from("facilities").select("*").order("name", { ascending: true }),
     safeAll<Claim>((f, t) =>
-      supabase.from("claims").select("*").eq("present", true).range(f, t)
+      supabase.from("claims").select("*").eq("present", true).range(f, t), 8
     ),
-    safeAll<Payment>((f, t) => supabase.from("payments").select("*").range(f, t)),
+    safeAll<Payment>((f, t) => supabase.from("payments").select("*").range(f, t), 12),
     safeAll<Negotiation>((f, t) => supabase.from("negotiations").select("*").range(f, t)),
-    safeAll<BilledClaim>((f, t) => supabase.from("billed_claims").select("*").range(f, t)),
+    safeAll<BilledClaim>((f, t) => supabase.from("billed_claims").select("*").range(f, t), 8),
     safeAll<Authorization>((f, t) => supabase.from("authorizations").select("*").range(f, t)),
     safeAll<Census>((f, t) => supabase.from("census").select("*").range(f, t)),
     safeAll<RepriceRow>((f, t) => supabase.from("repricing").select("*").range(f, t)),
