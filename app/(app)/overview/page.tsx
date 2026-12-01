@@ -53,17 +53,45 @@ export default async function OverviewPage({
     rows.filter((r) => r.facility_id != null && facIds.has(r.facility_id));
 
   const safeAll = <T,>(
-    build: (f: number, t: number) => PromiseLike<{ data: T[] | null; error: unknown }>
-  ) => selectAll<T>(build as never).catch(() => [] as T[]);
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    build: (f: number, t: number) => PromiseLike<{ data: any[] | null; error: unknown }>,
+    concurrency = 5
+  ) => selectAll<T>(build as never, 1000, concurrency).catch(() => [] as T[]);
 
+  // Fetch only the columns each metric actually uses (payments/billed are huge),
+  // and raise concurrency so the big tables page in fewer round-trip waves.
   const [claimsRaw, paymentsRaw, billedRaw, authsRaw, issuesRaw] = await Promise.all([
     safeAll<Claim>((f, t) =>
-      supabase.from("claims").select("*").eq("present", true).range(f, t)
+      supabase
+        .from("claims")
+        .select("facility_id,member_id,age_days,balance,claim_status")
+        .eq("present", true)
+        .range(f, t),
+      8
     ),
-    safeAll<Payment>((f, t) => supabase.from("payments").select("*").range(f, t)),
-    safeAll<BilledClaim>((f, t) => supabase.from("billed_claims").select("*").range(f, t)),
-    safeAll<Authorization>((f, t) => supabase.from("authorizations").select("*").range(f, t)),
-    safeAll<AuthIssue>((f, t) => supabase.from("auth_issues").select("*").range(f, t)),
+    safeAll<Payment>((f, t) =>
+      supabase
+        .from("payments")
+        .select("facility_id,paid_amount,deposit_date,payment_entered,period")
+        .range(f, t),
+      12
+    ),
+    safeAll<BilledClaim>((f, t) =>
+      supabase
+        .from("billed_claims")
+        .select("facility_id,total_amount,period,entered_date,patient_name,loc_units")
+        .range(f, t),
+      8
+    ),
+    safeAll<Authorization>((f, t) =>
+      supabase
+        .from("authorizations")
+        .select("facility_id,patient_name,start_date,admit_date,created_at,discharged,discharge_date,next_review_date")
+        .range(f, t)
+    ),
+    safeAll<AuthIssue>((f, t) =>
+      supabase.from("auth_issues").select("facility_id,status").range(f, t)
+    ),
   ]);
 
   const claims = inScope(claimsRaw).filter(
