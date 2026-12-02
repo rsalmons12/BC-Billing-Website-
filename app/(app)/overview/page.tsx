@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { requireProfile, accessibleFacilities } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
@@ -64,14 +65,24 @@ export default async function OverviewPage({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const scoped = (q: any) => (picked === "all" ? q : q.eq("facility_id", picked));
 
+  // Fetch only the columns each metric uses — payments is ~140k rows, so pulling
+  // all 18 columns just to sum two figures is the bulk of the wait.
   const [claimsRaw, paymentsRaw, billedRaw, authsRaw, issuesRaw] = await Promise.all([
     safeAll<Claim>((f, t) =>
-      scoped(supabase.from("claims").select("*").eq("present", true)).range(f, t)
+      scoped(supabase.from("claims").select("facility_id,member_id,age_days,balance,claim_status").eq("present", true)).range(f, t)
     ),
-    safeAll<Payment>((f, t) => scoped(supabase.from("payments").select("*")).range(f, t)),
-    safeAll<BilledClaim>((f, t) => scoped(supabase.from("billed_claims").select("*")).range(f, t)),
-    safeAll<Authorization>((f, t) => scoped(supabase.from("authorizations").select("*")).range(f, t)),
-    safeAll<AuthIssue>((f, t) => scoped(supabase.from("auth_issues").select("*")).range(f, t)),
+    safeAll<Payment>((f, t) =>
+      scoped(supabase.from("payments").select("facility_id,paid_amount,deposit_date,payment_entered,period")).range(f, t)
+    ),
+    safeAll<BilledClaim>((f, t) =>
+      scoped(supabase.from("billed_claims").select("facility_id,total_amount,period,entered_date,patient_name,loc_units")).range(f, t)
+    ),
+    safeAll<Authorization>((f, t) =>
+      scoped(supabase.from("authorizations").select("facility_id,patient_name,start_date,admit_date,created_at,discharged,discharge_date,next_review_date")).range(f, t)
+    ),
+    safeAll<AuthIssue>((f, t) =>
+      scoped(supabase.from("auth_issues").select("facility_id,status")).range(f, t)
+    ),
   ]);
 
   const claims = inScope(claimsRaw).filter(
@@ -204,18 +215,6 @@ export default async function OverviewPage({
   const heroThird = collectionRate >= 0.9 ? "Ahead of the Curve." : "On the Right Track.";
 
   const pickerFacilities = facilities.map((f) => ({ id: f.id, label: f.short_name || f.name }));
-
-  // Census — expected revenue on the current census's outstanding claims
-  // (each patient's per-day reimbursement × their outstanding AR lines). Reuses
-  // the same calc as the daily recap. Scoped to the viewed facility(ies).
-  const recaps = await computeFacilityRecaps(supabase, {
-    facilityIds: Array.from(facIds),
-    includeDemo: showDemo,
-  }).catch(() => []);
-  const censusReceivables = recaps
-    .flatMap((r) => r.censusReceivables)
-    .sort((a, b) => b.expected - a.expected);
-  const censusExpectedTotal = censusReceivables.reduce((s, r) => s + r.expected, 0);
 
   // Export: the headline KPIs followed by the level-of-care table, one sheet.
   const scopeLabel = picked === "all" ? "All facilities" : scopedFacilities[0]?.short_name || scopedFacilities[0]?.name || "Facility";
@@ -455,66 +454,21 @@ export default async function OverviewPage({
             )}
           </section>
 
-          {/* Census — expected revenue on outstanding claims */}
-          {censusReceivables.length > 0 && (
-            <section className="card p-5">
-              <div className="mb-1 flex flex-wrap items-end justify-between gap-2">
-                <div>
-                  <div className="font-display text-lg font-bold">
-                    Census — Expected Revenue on Outstanding Claims
-                  </div>
-                  <div className="text-xs text-surface-muted">
-                    Each current-census patient&apos;s per-day reimbursement × their outstanding AR
-                    lines.
-                  </div>
+          {/* Census — expected revenue on outstanding claims. Heavy (loads its
+              own payments/census), so it STREAMS in separately instead of
+              blocking the dashboard above. */}
+          <Suspense
+            fallback={
+              <section className="card p-5">
+                <div className="flex items-center gap-3 text-sm text-surface-muted">
+                  <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-surface-border border-t-command" />
+                  Loading census — expected revenue on outstanding claims…
                 </div>
-                <div className="text-right">
-                  <div className="text-[11px] font-semibold uppercase tracking-wide text-surface-muted">
-                    Total expected on current census
-                  </div>
-                  <div className="font-display text-2xl font-bold text-recovered">
-                    {money(censusExpectedTotal)}
-                  </div>
-                </div>
-              </div>
-              <div className="mt-3 overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="text-left text-surface-muted">
-                      <th className="th">Patient</th>
-                      <th className="th">Level</th>
-                      <th className="th text-right">Per day</th>
-                      <th className="th text-right">Outstanding</th>
-                      <th className="th text-right">Expected Revenue</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {censusReceivables.map((r, i) => (
-                      <tr key={`${r.patient}-${i}`} className="border-t border-surface-border">
-                        <td className="td font-medium text-surface-ink">{r.patient}</td>
-                        <td className="td text-surface-muted">{r.loc}</td>
-                        <td className="td text-right font-mono">{money(r.perDay)}/day</td>
-                        <td className="td text-right font-mono">
-                          {r.outstanding} {r.loc}
-                        </td>
-                        <td className="td text-right font-mono font-semibold text-recovered">
-                          {money(r.expected)}
-                        </td>
-                      </tr>
-                    ))}
-                    <tr className="border-t-2 border-surface-border font-semibold">
-                      <td className="td" colSpan={4}>
-                        Total expected on current census
-                      </td>
-                      <td className="td text-right font-mono text-recovered">
-                        {money(censusExpectedTotal)}
-                      </td>
-                    </tr>
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          )}
+              </section>
+            }
+          >
+            <CensusSection facIds={Array.from(facIds)} showDemo={showDemo} />
+          </Suspense>
 
           {/* Brand footer */}
           <section className="relative overflow-hidden rounded-2xl bg-command p-5 text-command-text shadow-card">
@@ -542,6 +496,80 @@ export default async function OverviewPage({
         </div>
       </main>
     </>
+  );
+}
+
+// Streamed separately from the main dashboard: loads the census recaps (its own
+// payments/census queries) and renders the expected-revenue table when ready.
+async function CensusSection({ facIds, showDemo }: { facIds: string[]; showDemo: boolean }) {
+  const supabase = createClient();
+  const recaps = await computeFacilityRecaps(supabase, {
+    facilityIds: facIds,
+    includeDemo: showDemo,
+  }).catch(() => []);
+  const censusReceivables = recaps
+    .flatMap((r) => r.censusReceivables)
+    .sort((a, b) => b.expected - a.expected);
+  const censusExpectedTotal = censusReceivables.reduce((s, r) => s + r.expected, 0);
+  if (censusReceivables.length === 0) return null;
+
+  return (
+    <section className="card p-5">
+      <div className="mb-1 flex flex-wrap items-end justify-between gap-2">
+        <div>
+          <div className="font-display text-lg font-bold">
+            Census — Expected Revenue on Outstanding Claims
+          </div>
+          <div className="text-xs text-surface-muted">
+            Each current-census patient&apos;s per-day reimbursement × their outstanding AR lines.
+          </div>
+        </div>
+        <div className="text-right">
+          <div className="text-[11px] font-semibold uppercase tracking-wide text-surface-muted">
+            Total expected on current census
+          </div>
+          <div className="font-display text-2xl font-bold text-recovered">
+            {money(censusExpectedTotal)}
+          </div>
+        </div>
+      </div>
+      <div className="mt-3 overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-left text-surface-muted">
+              <th className="th">Patient</th>
+              <th className="th">Level</th>
+              <th className="th text-right">Per day</th>
+              <th className="th text-right">Outstanding</th>
+              <th className="th text-right">Expected Revenue</th>
+            </tr>
+          </thead>
+          <tbody>
+            {censusReceivables.map((r, i) => (
+              <tr key={`${r.patient}-${i}`} className="border-t border-surface-border">
+                <td className="td font-medium text-surface-ink">{r.patient}</td>
+                <td className="td text-surface-muted">{r.loc}</td>
+                <td className="td text-right font-mono">{money(r.perDay)}/day</td>
+                <td className="td text-right font-mono">
+                  {r.outstanding} {r.loc}
+                </td>
+                <td className="td text-right font-mono font-semibold text-recovered">
+                  {money(r.expected)}
+                </td>
+              </tr>
+            ))}
+            <tr className="border-t-2 border-surface-border font-semibold">
+              <td className="td" colSpan={4}>
+                Total expected on current census
+              </td>
+              <td className="td text-right font-mono text-recovered">
+                {money(censusExpectedTotal)}
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   );
 }
 
