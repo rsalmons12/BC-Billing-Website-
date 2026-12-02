@@ -16,7 +16,7 @@ export default async function AppLayout({
   return (
     <div
       className="flex h-screen flex-col overflow-hidden md:flex-row"
-      style={{ height: "100dvh" }}
+      style={{ height: "calc(100dvh - env(safe-area-inset-top, 0px))" }}
     >
       <TabGuard allowed={allowed} fallback={fallback} />
       <Sidebar profile={profile} />
