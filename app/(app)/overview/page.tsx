@@ -53,17 +53,25 @@ export default async function OverviewPage({
     rows.filter((r) => r.facility_id != null && facIds.has(r.facility_id));
 
   const safeAll = <T,>(
-    build: (f: number, t: number) => PromiseLike<{ data: T[] | null; error: unknown }>
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    build: (f: number, t: number) => PromiseLike<{ data: any[] | null; error: unknown }>
   ) => selectAll<T>(build as never).catch(() => [] as T[]);
+
+  // When viewing ONE facility, filter in the query so we don't haul every
+  // facility's rows (payments alone is ~140k) just to drop them in JS. The
+  // "all" management view still loads everything (RLS scopes to accessible
+  // facilities); `inScope` then applies the demo-facility exclusion.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const scoped = (q: any) => (picked === "all" ? q : q.eq("facility_id", picked));
 
   const [claimsRaw, paymentsRaw, billedRaw, authsRaw, issuesRaw] = await Promise.all([
     safeAll<Claim>((f, t) =>
-      supabase.from("claims").select("*").eq("present", true).range(f, t)
+      scoped(supabase.from("claims").select("*").eq("present", true)).range(f, t)
     ),
-    safeAll<Payment>((f, t) => supabase.from("payments").select("*").range(f, t)),
-    safeAll<BilledClaim>((f, t) => supabase.from("billed_claims").select("*").range(f, t)),
-    safeAll<Authorization>((f, t) => supabase.from("authorizations").select("*").range(f, t)),
-    safeAll<AuthIssue>((f, t) => supabase.from("auth_issues").select("*").range(f, t)),
+    safeAll<Payment>((f, t) => scoped(supabase.from("payments").select("*")).range(f, t)),
+    safeAll<BilledClaim>((f, t) => scoped(supabase.from("billed_claims").select("*")).range(f, t)),
+    safeAll<Authorization>((f, t) => scoped(supabase.from("authorizations").select("*")).range(f, t)),
+    safeAll<AuthIssue>((f, t) => scoped(supabase.from("auth_issues").select("*")).range(f, t)),
   ]);
 
   const claims = inScope(claimsRaw).filter(
