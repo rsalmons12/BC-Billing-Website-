@@ -1,7 +1,9 @@
 import { Suspense } from "react";
+import { unstable_cache } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireProfile, accessibleFacilities } from "@/lib/auth";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { selectAll } from "@/lib/supabase/page";
 import Header from "@/components/Header";
 import RecapActions from "@/components/overview/RecapActions";
@@ -291,11 +293,9 @@ export default async function OverviewPage({
             >
               <CollectedCards
                 facIds={Array.from(facIds)}
-                picked={picked}
                 monthLabel={monthLabel}
                 totalBilled={totalBilled}
                 thisKey={thisKey}
-                lastKey={lastKey}
               />
             </Suspense>
             <Kpi
@@ -493,15 +493,23 @@ export default async function OverviewPage({
 
 // Streamed separately from the main dashboard: loads the census recaps (its own
 // payments/census queries) and renders the expected-revenue table when ready.
+const cachedCensusReceivables = unstable_cache(
+  async (facIds: string[], showDemo: boolean) => {
+    const admin = createAdminClient();
+    const recaps = await computeFacilityRecaps(admin, {
+      facilityIds: facIds,
+      includeDemo: showDemo,
+    }).catch(() => []);
+    return recaps.flatMap((r) => r.censusReceivables);
+  },
+  ["overview-census-v1"],
+  { revalidate: 1800 }
+);
+
 async function CensusSection({ facIds, showDemo }: { facIds: string[]; showDemo: boolean }) {
-  const supabase = createClient();
-  const recaps = await computeFacilityRecaps(supabase, {
-    facilityIds: facIds,
-    includeDemo: showDemo,
-  }).catch(() => []);
-  const censusReceivables = recaps
-    .flatMap((r) => r.censusReceivables)
-    .sort((a, b) => b.expected - a.expected);
+  const censusReceivables = (await cachedCensusReceivables(facIds, showDemo)).sort(
+    (a, b) => b.expected - a.expected
+  );
   const censusExpectedTotal = censusReceivables.reduce((s, r) => s + r.expected, 0);
   if (censusReceivables.length === 0) return null;
 
@@ -565,47 +573,51 @@ async function CensusSection({ facIds, showDemo }: { facIds: string[]; showDemo:
   );
 }
 
-// Streamed Total Collected + Collection Rate. Loads the big payments table on
-// its own so the rest of the dashboard renders immediately.
+// Sum of paid_amount for the current month, cached per facility scope so the
+// 140k-row scan runs at most once per revalidate window instead of on every
+// Overview load. Uses the admin client (no per-request cookies) and filters to
+// the caller's accessible facilities; same periodOf month logic as everywhere.
+const cachedCollected = unstable_cache(
+  async (facIds: string[], thisKey: string): Promise<{ collected: number }> => {
+    if (facIds.length === 0) return { collected: 0 };
+    const admin = createAdminClient();
+    const facSet = new Set(facIds);
+    const rows = await selectAll<Payment>((f, t) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const q: any = admin
+        .from("payments")
+        .select("facility_id,paid_amount,deposit_date,payment_entered,period")
+        .in("facility_id", facIds);
+      return q.range(f, t);
+    }).catch(() => [] as Payment[]);
+    const payMonth = (p: Payment) =>
+      periodOf(p.deposit_date ?? "", p.payment_entered ?? "", p.period ?? "");
+    let collected = 0;
+    for (const p of rows) {
+      if (p.facility_id == null || !facSet.has(p.facility_id)) continue;
+      if (payMonth(p) === thisKey) collected += num(p.paid_amount);
+    }
+    return { collected };
+  },
+  ["overview-collected-v1"],
+  { revalidate: 1800 }
+);
+
+// Streamed Total Collected + Collection Rate so the rest of the dashboard
+// renders immediately.
 async function CollectedCards({
   facIds,
-  picked,
   monthLabel,
   totalBilled,
   thisKey,
-  lastKey,
 }: {
   facIds: string[];
-  picked: string;
   monthLabel: string;
   totalBilled: number;
   thisKey: string;
-  lastKey: string;
 }) {
-  const supabase = createClient();
-  const facSet = new Set(facIds);
-  const rows = await selectAll<Payment>((f, t) => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    let q: any = supabase
-      .from("payments")
-      .select("facility_id,paid_amount,deposit_date,payment_entered,period");
-    if (picked !== "all") q = q.eq("facility_id", picked);
-    return q.range(f, t);
-  }).catch(() => [] as Payment[]);
-
-  const payMonth = (p: Payment) =>
-    periodOf(p.deposit_date ?? "", p.payment_entered ?? "", p.period ?? "");
-  let collected = 0;
-  let collectedLast = 0;
-  for (const p of rows) {
-    if (p.facility_id == null || !facSet.has(p.facility_id)) continue;
-    const m = payMonth(p);
-    if (m === thisKey) collected += num(p.paid_amount);
-    else if (m === lastKey) collectedLast += num(p.paid_amount);
-  }
-  void collectedLast;
+  const { collected } = await cachedCollected(facIds, thisKey);
   const rate = totalBilled > 0 ? collected / totalBilled : collected > 0 ? 1 : 0;
-
   return (
     <>
       <Kpi label="Total Collected" value={money(collected)} sub={monthLabel} icon="📈" badge="green" green />
