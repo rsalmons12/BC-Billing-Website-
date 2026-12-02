@@ -16,7 +16,10 @@ const config: CapacitorConfig = {
     cleartext: false,
   },
   ios: {
-    contentInset: "always",
+    // "never" lets the web app own its safe-area handling via CSS
+    // env(safe-area-inset-*). "always" auto-insets the WebView and fights that,
+    // which clipped the bottom nav's labels under the home indicator.
+    contentInset: "never",
   },
 };
 
