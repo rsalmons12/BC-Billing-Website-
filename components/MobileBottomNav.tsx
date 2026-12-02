@@ -84,7 +84,10 @@ export default function MobileBottomNav({ profile }: { profile: Profile }) {
         </div>
       )}
 
-      <nav className="shrink-0 border-t border-command-border bg-command text-command-text md:hidden">
+      <nav
+        className="shrink-0 border-t border-command-border bg-command text-command-text md:hidden"
+        style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
+      >
         <div className="grid grid-cols-5">
           {primary.map((item) => {
             const active = isActive(item.href);

@@ -16,10 +16,10 @@ const config: CapacitorConfig = {
     cleartext: false,
   },
   ios: {
-    // The installed app ships with "always" (auto-insets content by the top safe
-    // area). We compensate for that shift in CSS (app shell height subtracts the
-    // top inset) so the fix reaches the installed app live, without a rebuild.
-    contentInset: "always",
+    // "never": the web app owns safe-area handling via CSS env(safe-area-inset-*)
+    // (padding-top on the app shell for the status bar, padding-bottom on the
+    // bottom nav for the home indicator). Requires a native rebuild to apply.
+    contentInset: "never",
   },
 };
 

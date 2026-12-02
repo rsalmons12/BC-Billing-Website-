@@ -14,7 +14,10 @@ export default async function AppLayout({
   const fallback = allowed[0] ?? "/pending";
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden md:flex-row">
+    <div
+      className="flex h-screen flex-col overflow-hidden md:flex-row"
+      style={{ height: "100dvh", paddingTop: "env(safe-area-inset-top)" }}
+    >
       <TabGuard allowed={allowed} fallback={fallback} />
       <Sidebar profile={profile} />
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
