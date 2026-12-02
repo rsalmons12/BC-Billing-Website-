@@ -53,7 +53,7 @@ export default function MobileBottomNav({ profile }: { profile: Profile }) {
         <div className="fixed inset-0 z-50 md:hidden" onClick={() => setMoreOpen(false)}>
           <div className="absolute inset-0 bg-black/40" />
           <div
-            className="absolute inset-x-0 bottom-0 max-h-[70vh] overflow-y-auto rounded-t-2xl border-t border-surface-border bg-surface-card p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] shadow-2xl"
+            className="absolute inset-x-0 bottom-0 max-h-[70vh] overflow-y-auto rounded-t-2xl border-t border-surface-border bg-surface-card p-4 shadow-2xl"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-surface-border" />
@@ -84,10 +84,7 @@ export default function MobileBottomNav({ profile }: { profile: Profile }) {
         </div>
       )}
 
-      <nav
-        className="shrink-0 border-t border-command-border bg-command text-command-text md:hidden"
-        style={{ paddingBottom: "env(safe-area-inset-bottom)" }}
-      >
+      <nav className="shrink-0 border-t border-command-border bg-command text-command-text md:hidden">
         <div className="grid grid-cols-5">
           {primary.map((item) => {
             const active = isActive(item.href);
