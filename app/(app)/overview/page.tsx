@@ -65,14 +65,13 @@ export default async function OverviewPage({
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const scoped = (q: any) => (picked === "all" ? q : q.eq("facility_id", picked));
 
-  // Fetch only the columns each metric uses — payments is ~140k rows, so pulling
-  // all 18 columns just to sum two figures is the bulk of the wait.
-  const [claimsRaw, paymentsRaw, billedRaw, authsRaw, issuesRaw] = await Promise.all([
+  // Fetch only the columns each metric uses. PAYMENTS (~140k rows) is NOT loaded
+  // here — the collected numbers that need it stream in separately (see
+  // <CollectedCards>) so this blocking load stays small and the dashboard paints
+  // fast instead of waiting on the whole payments table.
+  const [claimsRaw, billedRaw, authsRaw, issuesRaw] = await Promise.all([
     safeAll<Claim>((f, t) =>
       scoped(supabase.from("claims").select("facility_id,member_id,age_days,balance,claim_status").eq("present", true)).range(f, t)
-    ),
-    safeAll<Payment>((f, t) =>
-      scoped(supabase.from("payments").select("facility_id,paid_amount,deposit_date,payment_entered,period")).range(f, t)
     ),
     safeAll<BilledClaim>((f, t) =>
       scoped(supabase.from("billed_claims").select("facility_id,total_amount,period,entered_date,patient_name,loc_units")).range(f, t)
@@ -88,7 +87,6 @@ export default async function OverviewPage({
   const claims = inScope(claimsRaw).filter(
     (c) => !isExcludedMember(c.member_id) && !isStaleClaim(c.age_days)
   );
-  const payments = inScope(paymentsRaw);
   const billed = inScope(billedRaw);
   const auths = inScope(authsRaw);
   const issues = inScope(issuesRaw);
@@ -102,21 +100,11 @@ export default async function OverviewPage({
   const lastLabel = lastDate.toLocaleString("en-US", { month: "short", year: "numeric" });
 
   const bilMonth = (b: BilledClaim) => b.period || periodOf(b.entered_date ?? "");
-  const payMonth = (p: Payment) =>
-    periodOf(p.deposit_date ?? "", p.payment_entered ?? "", p.period ?? "");
 
   const billedThisRows = billed.filter((b) => bilMonth(b) === thisKey);
   const billedLastRows = billed.filter((b) => bilMonth(b) === lastKey);
   const totalBilled = billedThisRows.reduce((s, b) => s + num(b.total_amount), 0);
   const totalBilledLast = billedLastRows.reduce((s, b) => s + num(b.total_amount), 0);
-  const totalCollected = payments
-    .filter((p) => payMonth(p) === thisKey)
-    .reduce((s, p) => s + num(p.paid_amount), 0);
-  const totalCollectedLast = payments
-    .filter((p) => payMonth(p) === lastKey)
-    .reduce((s, p) => s + num(p.paid_amount), 0);
-  const collectionRate =
-    totalBilled > 0 ? totalCollected / totalBilled : totalCollected > 0 ? 1 : 0;
   const totalAR = claims.reduce((s, c) => s + arBalance(c.balance), 0);
 
   // ---- Authorizations (current auth per patient) ----
@@ -211,8 +199,10 @@ export default async function OverviewPage({
   };
 
   const billedPct = pct(totalBilled, totalBilledLast);
-  const doingWell = collectionRate >= 0.9 && openAuthIssues === 0;
-  const heroThird = collectionRate >= 0.9 ? "Ahead of the Curve." : "On the Right Track.";
+  // Collection-rate-based messaging moved to billing trend so the hero doesn't
+  // depend on the (streamed) payments total.
+  const doingWell = (billedPct == null || billedPct >= 0) && openAuthIssues === 0;
+  const heroThird = doingWell ? "Ahead of the Curve." : "On the Right Track.";
 
   const pickerFacilities = facilities.map((f) => ({ id: f.id, label: f.short_name || f.name }));
 
@@ -221,8 +211,6 @@ export default async function OverviewPage({
   const overviewExport: ExportRow[] = [
     { Metric: "Scope", Value: scopeLabel },
     { Metric: `Total Billed (${monthLabel})`, Value: money(totalBilled) },
-    { Metric: `Total Collected (${monthLabel})`, Value: money(totalCollected) },
-    { Metric: "Collection Rate", Value: `${(collectionRate * 100).toFixed(1)}%` },
     { Metric: "Total Outstanding (AR)", Value: money(totalAR) },
     { Metric: "Active Authorizations", Value: activeAuthCount },
     { Metric: "Auth Due For Review", Value: authDue },
@@ -291,21 +279,25 @@ export default async function OverviewPage({
           {/* Top KPIs */}
           <section className="grid grid-cols-2 gap-3 md:grid-cols-3 lg:grid-cols-6">
             <Kpi label="Total Billed" value={money(totalBilled)} sub={monthLabel} icon="$" badge="blue" />
-            <Kpi
-              label="Total Collected"
-              value={money(totalCollected)}
-              sub={monthLabel}
-              icon="📈"
-              badge="green"
-              green
-            />
-            <Kpi
-              label="Collection Rate"
-              value={`${(collectionRate * 100).toFixed(1)}%`}
-              sub={monthLabel}
-              icon="🛡"
-              badge="green"
-            />
+            {/* Collected + Collection Rate need the 140k-row payments table, so
+                they stream in on their own instead of blocking the dashboard. */}
+            <Suspense
+              fallback={
+                <>
+                  <KpiSkeleton label="Total Collected" sub={monthLabel} />
+                  <KpiSkeleton label="Collection Rate" sub={monthLabel} />
+                </>
+              }
+            >
+              <CollectedCards
+                facIds={Array.from(facIds)}
+                picked={picked}
+                monthLabel={monthLabel}
+                totalBilled={totalBilled}
+                thisKey={thisKey}
+                lastKey={lastKey}
+              />
+            </Suspense>
             <Kpi
               label="Total Outstanding"
               value={money(totalAR)}
@@ -570,6 +562,65 @@ async function CensusSection({ facIds, showDemo }: { facIds: string[]; showDemo:
         </table>
       </div>
     </section>
+  );
+}
+
+// Streamed Total Collected + Collection Rate. Loads the big payments table on
+// its own so the rest of the dashboard renders immediately.
+async function CollectedCards({
+  facIds,
+  picked,
+  monthLabel,
+  totalBilled,
+  thisKey,
+  lastKey,
+}: {
+  facIds: string[];
+  picked: string;
+  monthLabel: string;
+  totalBilled: number;
+  thisKey: string;
+  lastKey: string;
+}) {
+  const supabase = createClient();
+  const facSet = new Set(facIds);
+  const rows = await selectAll<Payment>((f, t) => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    let q: any = supabase
+      .from("payments")
+      .select("facility_id,paid_amount,deposit_date,payment_entered,period");
+    if (picked !== "all") q = q.eq("facility_id", picked);
+    return q.range(f, t);
+  }).catch(() => [] as Payment[]);
+
+  const payMonth = (p: Payment) =>
+    periodOf(p.deposit_date ?? "", p.payment_entered ?? "", p.period ?? "");
+  let collected = 0;
+  let collectedLast = 0;
+  for (const p of rows) {
+    if (p.facility_id == null || !facSet.has(p.facility_id)) continue;
+    const m = payMonth(p);
+    if (m === thisKey) collected += num(p.paid_amount);
+    else if (m === lastKey) collectedLast += num(p.paid_amount);
+  }
+  void collectedLast;
+  const rate = totalBilled > 0 ? collected / totalBilled : collected > 0 ? 1 : 0;
+
+  return (
+    <>
+      <Kpi label="Total Collected" value={money(collected)} sub={monthLabel} icon="📈" badge="green" green />
+      <Kpi label="Collection Rate" value={`${(rate * 100).toFixed(1)}%`} sub={monthLabel} icon="🛡" badge="green" />
+    </>
+  );
+}
+
+function KpiSkeleton({ label, sub }: { label: string; sub: string }) {
+  return (
+    <div className="card relative overflow-hidden p-4">
+      <div className="text-[11px] font-semibold uppercase tracking-wide text-surface-muted">{label}</div>
+      <div className="mt-2 h-7 w-24 animate-pulse rounded bg-surface-border" />
+      <div className="mt-1 text-[11px] text-surface-muted">{sub}</div>
+    </div>
   );
 }
 
