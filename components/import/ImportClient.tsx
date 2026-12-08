@@ -145,13 +145,12 @@ export default function ImportClient({ facilities }: { facilities: Facility[] })
     const touchedFacilityIds = Array.from(
       new Set(claimsToWrite.map((c) => c.facility_id))
     );
-    const importedIds = new Set(claimsToWrite.map((c) => c.claim_id));
 
     addLog(
       `Mapped ${claimsToWrite.length} claims across ${touchedFacilityIds.length} facilities.`
     );
 
-    // Existing claim_ids in touched facilities (to detect brand-new + dropoffs).
+    // Existing claim_ids in touched facilities (to detect which rows are brand-new).
     const existing = new Set<string>();
     for (const fids of chunk(touchedFacilityIds, 50)) {
       const rows = await selectAll<{ claim_id: string }>((f, t) =>
@@ -213,33 +212,12 @@ export default function ImportClient({ facilities }: { facilities: Facility[] })
       addLog(`Seeded notes for ${seeds.length} new claims.`);
     }
 
-    // Mark dropoffs: present=false for claims in touched facilities not in this file.
-    const dropoffs: string[] = [];
-    for (const fids of chunk(touchedFacilityIds, 50)) {
-      const rows = await selectAll<{ claim_id: string }>((f, t) =>
-        supabase
-          .from("claims")
-          .select("claim_id")
-          .in("facility_id", fids)
-          .eq("present", true)
-          .range(f, t)
-      );
-      for (const row of rows) {
-        if (!importedIds.has(row.claim_id)) dropoffs.push(row.claim_id);
-      }
-    }
-    if (dropoffs.length) {
-      for (const batch of chunk(dropoffs, 200)) {
-        const { error } = await supabase
-          .from("claims")
-          .update({ present: false, updated_at: nowIso })
-          .in("claim_id", batch);
-        if (error) addLog(`Dropoff warning: ${error.message}`);
-      }
-      addLog(`Marked ${dropoffs.length} claims as no longer present.`);
-    }
+    // NOTE: No dropoff pass. Imports only add/update claims — an upload never
+    // marks other claims present=false. A claim leaves the active view only
+    // when explicitly removed, so uploading a partial file can no longer wipe
+    // the rest of a facility's claims.
 
-    addLog("✓ Import complete. Notes were preserved across the re-import.");
+    addLog("✓ Import complete. Existing claims were kept — nothing was removed.");
     setBusy(false);
     setDone(true);
   }
