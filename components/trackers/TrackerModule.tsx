@@ -19,6 +19,19 @@ function monthLabel(ym: string): string {
 
 const num = (v: unknown) => (typeof v === "number" ? v : 0);
 
+// Current work-week range (Mon–Sat) for the report subtitle, e.g. "Dec 7–Dec 12, 2026".
+function currentWeekRange(): string {
+  const now = new Date();
+  const mon = new Date(now);
+  mon.setDate(now.getDate() - ((now.getDay() + 6) % 7)); // back to Monday
+  const sat = new Date(mon);
+  sat.setDate(mon.getDate() + 5);
+  const f = (d: Date) => d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+  return `${f(mon)}–${f(sat)}, ${sat.getFullYear()}`;
+}
+// Make a facility name safe for a filename.
+const safeName = (s: string) => s.replace(/[^\w.-]+/g, "_").replace(/^_+|_+$/g, "") || "Facility";
+
 // Sentinel facility filter for the drill-down "— No facility —" bubble: claims
 // whose facility_id is null or doesn't resolve to a known facility.
 const NO_FACILITY = "__nofac__";
@@ -91,6 +104,19 @@ export interface TrackerConfig {
   // Set false for read-only "visual" reports (e.g. Billed) so the import log
   // doesn't talk about preserving notes.
   preservesNotes?: boolean;
+  // Optional "clean weekly report" export: a trimmed set of columns, downloaded
+  // per-facility or as a .zip with one file per facility. Separate from the raw
+  // ↓ Export (which dumps every tracker column for the current filter).
+  reportExport?: {
+    title: string; // report heading, e.g. "Repricing Weekly Report"
+    filenameBase: string; // file prefix, e.g. "Repricing_Weekly_Report"
+    columns: {
+      label: string;
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      value: (r: Record<string, any>) => unknown;
+      fmt?: "money" | "pct";
+    }[];
+  };
   // Optional summary/analytics block rendered above the table (uses the
   // currently-filtered rows).
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -228,6 +254,9 @@ export default function TrackerModule({
   const [search, setSearch] = useState("");
   const [saveState, setSaveState] = useState("");
   const [showImport, setShowImport] = useState(false);
+  const [showReport, setShowReport] = useState(false);
+  const [reportSel, setReportSel] = useState<string[]>([]);
+  const [reportBusy, setReportBusy] = useState(false);
   const [extraFilter, setExtraFilter] = useState(config.defaultExtraFilter ?? "all");
   // Interactive column-header sort. null = use the config's default order.
   const [sort, setSort] = useState<{ key: string; dir: 1 | -1 } | null>(null);
@@ -702,6 +731,75 @@ export default function TrackerModule({
     XLSX.writeFile(wb, `${config.table}${fac}.xlsx`);
   };
 
+  // Clean weekly report: trimmed columns (config.reportExport), one facility per
+  // file. One facility → a single .xlsx; several → a .zip of per-facility files.
+  // Pulls the full claim set for each facility (ignores search/status filters) so
+  // every claim for that facility is on the report.
+  const runReport = async (facilityIds: string[]) => {
+    const rep = config.reportExport;
+    if (!rep || facilityIds.length === 0) return;
+    setReportBusy(true);
+    try {
+      const XLSX = await import("xlsx");
+      const all = await selectAll<Row>((f, t) =>
+        supabase.from(config.table).select("*").in("facility_id", facilityIds).range(f, t)
+      );
+      const groups = new Map<string, Row[]>();
+      for (const id of facilityIds) groups.set(id, []);
+      for (const r of all) groups.get(r.facility_id ?? "")?.push(r);
+
+      const buildWB = (facLabel: string, frows: Row[]) => {
+        const aoa: unknown[][] = [
+          [`${rep.title} — ${facLabel}`],
+          [`Week of ${currentWeekRange()}  ·  all repricing claims (${frows.length})`],
+          [],
+          rep.columns.map((c) => c.label),
+        ];
+        for (const r of frows) aoa.push(rep.columns.map((c) => c.value(r)));
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        const dataStart = 4; // 0-based row index where data begins
+        rep.columns.forEach((c, ci) => {
+          if (!c.fmt) return;
+          for (let ri = 0; ri < frows.length; ri++) {
+            const cell = ws[XLSX.utils.encode_cell({ r: dataStart + ri, c: ci })];
+            if (cell && typeof cell.v === "number")
+              cell.z = c.fmt === "money" ? "$#,##0.00" : "0.0%";
+          }
+        });
+        ws["!cols"] = rep.columns.map((c) => ({ wch: Math.max(12, c.label.length + 2) }));
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, facLabel.slice(0, 28) || "Report");
+        return wb;
+      };
+
+      if (facilityIds.length === 1) {
+        const id = facilityIds[0];
+        const label = facName(id) || "Facility";
+        XLSX.writeFile(buildWB(label, groups.get(id) ?? []), `${rep.filenameBase}-${safeName(label)}.xlsx`);
+      } else {
+        const JSZip = (await import("jszip")).default;
+        const zip = new JSZip();
+        for (const id of facilityIds) {
+          const label = facName(id) || id;
+          const buf = XLSX.write(buildWB(label, groups.get(id) ?? []), { type: "array", bookType: "xlsx" });
+          zip.file(`${rep.filenameBase}-${safeName(label)}.xlsx`, buf);
+        }
+        const blob = await zip.generateAsync({ type: "blob" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `${rep.filenameBase}-${facilityIds.length}-facilities.zip`;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+      setShowReport(false);
+    } catch (e) {
+      setSaveState(`Report error: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setReportBusy(false);
+    }
+  };
+
   // Re-file every currently-shown row to a chosen facility (management).
   const bulkReassign = async (fid: string) => {
     const ids = filtered.map((r) => r.id);
@@ -1042,6 +1140,71 @@ export default function TrackerModule({
           <button onClick={exportXlsx} className="btn-ghost" disabled={filtered.length === 0}>
             ↓ Export
           </button>
+          {config.reportExport && (
+            <div className="relative">
+              <button
+                onClick={() => {
+                  setReportSel(
+                    facilityFilter !== "all" && facilityFilter !== NO_FACILITY
+                      ? [facilityFilter]
+                      : facilities.map((f) => f.id)
+                  );
+                  setShowReport((s) => !s);
+                }}
+                className="btn-ghost"
+              >
+                ↓ Report
+              </button>
+              {showReport && (
+                <div className="absolute right-0 z-30 mt-1 w-72 rounded-lg border border-surface-border bg-surface-card p-3 shadow-xl">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-xs font-semibold text-surface-muted">
+                      Weekly report · pick facilities
+                    </span>
+                    <button
+                      className="text-xs font-semibold text-brand-green hover:underline"
+                      onClick={() =>
+                        setReportSel(
+                          reportSel.length === facilities.length ? [] : facilities.map((f) => f.id)
+                        )
+                      }
+                    >
+                      {reportSel.length === facilities.length ? "Clear" : "Select all"}
+                    </button>
+                  </div>
+                  <div className="max-h-52 space-y-1 overflow-auto">
+                    {facilities.map((f) => (
+                      <label key={f.id} className="flex items-center gap-2 text-sm">
+                        <input
+                          type="checkbox"
+                          checked={reportSel.includes(f.id)}
+                          onChange={(e) =>
+                            setReportSel(
+                              e.target.checked
+                                ? [...reportSel, f.id]
+                                : reportSel.filter((x) => x !== f.id)
+                            )
+                          }
+                        />
+                        <span>{f.short_name || f.name}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <button
+                    disabled={reportSel.length === 0 || reportBusy}
+                    onClick={() => runReport(reportSel)}
+                    className="btn-primary mt-3 w-full disabled:opacity-50"
+                  >
+                    {reportBusy
+                      ? "Building…"
+                      : reportSel.length > 1
+                        ? `Download zip (${reportSel.length} files)`
+                        : "Download"}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {isManagement && !readOnly && (
             <button onClick={() => setShowImport((s) => !s)} className="btn-gold">
               ↥ Import Excel
