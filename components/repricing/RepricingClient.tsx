@@ -310,6 +310,35 @@ const config: TrackerConfig = {
   // The payment date arrives on uploads, but a blank cell must never erase a
   // date already captured on a prior import.
   importSkipBlankKeys: ["payment_date"],
+  // Clean weekly report (↓ Report): one facility per file, or a zip of several.
+  reportExport: {
+    title: "Repricing Weekly Report",
+    filenameBase: "Repricing_Weekly_Report",
+    columns: [
+      { label: "Patient", value: (r) => r.patient_name ?? "" },
+      { label: "Claim ID", value: (r) => r.claim_id ?? "" },
+      { label: "Payer", value: (r) => r.payer ?? "" },
+      { label: "Claim Date", value: (r) => r.claim_date ?? "" },
+      { label: "Total (Charge)", value: (r) => num(r.charge_amount), fmt: "money" },
+      { label: "Proposed (Allowed)", value: (r) => num(r.amt_allowed), fmt: "money" },
+      { label: "Add'l Pmt", value: (r) => num(r.additional_payment), fmt: "money" },
+      {
+        label: "Total Paid",
+        value: (r) => num(r.amt_allowed) + num(r.additional_payment),
+        fmt: "money",
+      },
+      {
+        label: "Paid %",
+        value: (r) => {
+          const charge = num(r.charge_amount);
+          return charge > 0 ? (num(r.amt_allowed) + num(r.additional_payment)) / charge : 0;
+        },
+        fmt: "pct",
+      },
+      { label: "Status", value: (r) => r.payment_status ?? "" },
+      { label: "Payment Date", value: (r) => r.payment_date ?? "" },
+    ],
+  },
   columns,
 };
 
