@@ -43,7 +43,8 @@ export function arBalance(balance: unknown): number {
 // Collections/AR, no collector can be assigned or work their claims. Their data
 // is PRESERVED (they still exist in the database and Admin), just excluded from
 // every working/reporting surface. Matched by facility name or short name.
-export const EXCLUDED_FACILITY_PATTERNS: RegExp[] = [/\bkingsway\b/i, /\brenewed\b/i];
+// (Empty: Kingsway and Renewed Light were un-hidden so their AR can be worked.)
+export const EXCLUDED_FACILITY_PATTERNS: RegExp[] = [];
 export function isExcludedFacility(name: unknown): boolean {
   const s = String(name ?? "");
   if (!s.trim()) return false;
